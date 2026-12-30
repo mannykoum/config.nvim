@@ -3,7 +3,8 @@
 -- Opening a locked note asks for the passphrase and shows the note as markdown.
 -- Writing encrypts the buffer, checks that the result decrypts back to the same
 -- text, and only then replaces the file. Plain text never reaches the disk: the
--- buffer has no swap or undo file and only ciphertext is written.
+-- buffer has no swap or undo file, only ciphertext is written, and a locked
+-- buffer can only be saved whole, to its own file.
 local helper = require 'mdenc.helper'
 local uv = vim.uv
 
@@ -16,21 +17,15 @@ local config = {
   new_note_dir = nil, -- where :MdencNew puts notes; nil means the current directory
 }
 
--- The session passphrase. Only ever set to a passphrase that has just opened a
--- note or was typed twice for a new one.
+-- The session passphrase: the first one that opened a note, or was chosen for a
+-- new one, since Neovim started or :MdencLock ran.
 local session_passphrase = nil
 
--- Per open note: { passphrase, hint, signature, failed }.
+-- Per open note: { path, passphrase, hint, hash, opened_empty, failed }.
 local notes = {}
 
 local function report(message)
   vim.notify('mdenc: ' .. message, vim.log.levels.ERROR)
-end
-
--- Size and modification time, to notice a file that changed behind the buffer.
-local function signature(path)
-  local stat = uv.fs_stat(path)
-  return stat and string.format('%d:%d:%d', stat.size, stat.mtime.sec, stat.mtime.nsec) or nil
 end
 
 local function read_file(path)
@@ -43,34 +38,48 @@ local function read_file(path)
   return data
 end
 
+-- What is on disk now, as a hash: nil when there is no file. Compared with the
+-- hash taken when the note was read, this notices a note that changed behind
+-- the buffer (a sync from the phone) whatever the timestamps say.
+local function disk_hash(path)
+  local data = read_file(path)
+  return data and vim.fn.sha256(data) or nil
+end
+
 -- Writes beside the target and renames over it, so a failure part-way leaves
--- the old note intact. Only ciphertext passes through here.
+-- the old note intact. The temporary file is read back and compared before the
+-- rename: a disk that took only part of the data must not replace the note.
+-- Only ciphertext passes through here.
 local function replace_file(path, data)
   local stat = uv.fs_stat(path)
   local mode = stat and stat.mode % 512 or tonumber('644', 8)
   local temp = string.format('%s.tmp-%d', path, uv.os_getpid())
+  uv.fs_unlink(temp) -- a leftover from an earlier crash of this same process id
   local fd, err = uv.fs_open(temp, 'wx', mode)
   if not fd then
     return nil, err
   end
-  local ok, write_err = uv.fs_write(fd, data)
-  ok = ok and uv.fs_fsync(fd)
+  local written, write_err = uv.fs_write(fd, data)
+  local synced = written and uv.fs_fsync(fd)
   uv.fs_close(fd)
-  if ok then
-    uv.fs_chmod(temp, mode)
-    ok, write_err = uv.fs_rename(temp, path)
-  end
-  if not ok then
+  -- What counts is what is on disk, whatever the write call reported.
+  if not synced or read_file(temp) ~= data then
     uv.fs_unlink(temp)
-    return nil, write_err
+    return nil, write_err or 'the disk did not take the whole file'
+  end
+  uv.fs_chmod(temp, mode)
+  local renamed, rename_err = uv.fs_rename(temp, path)
+  if not renamed then
+    uv.fs_unlink(temp)
+    return nil, rename_err
   end
   return true
 end
 
-local function buffer_text(buf)
+local function buffer_text(buf, note)
   local lines = vim.api.nvim_buf_get_lines(buf, 0, -1, false)
-  if #lines == 1 and lines[1] == '' then
-    return ''
+  if #lines == 1 and lines[1] == '' and note.opened_empty then
+    return '' -- an empty note stays empty rather than gaining a newline
   end
   return table.concat(lines, '\n') .. (vim.bo[buf].endofline and '\n' or '')
 end
@@ -87,8 +96,8 @@ end
 
 -- A note that could not be opened stays empty and read-only, so that nothing
 -- typed into it can be saved over the real note.
-local function refuse_open(buf, message)
-  notes[buf] = { failed = true }
+local function refuse_open(buf, path, message)
+  notes[buf] = { path = path, failed = true }
   vim.bo[buf].modifiable = true
   vim.api.nvim_buf_set_lines(buf, 0, -1, false, {})
   vim.bo[buf].modified = false
@@ -96,107 +105,73 @@ local function refuse_open(buf, message)
   report(message .. ' :e to retry.')
 end
 
-local function prepare_buffer(buf)
-  vim.bo[buf].swapfile = false
-  vim.bo[buf].undofile = false
-  vim.bo[buf].buftype = 'acwrite'
-end
-
-local function open(buf, path)
-  prepare_buffer(buf)
-  notes[buf] = nil
-
-  local stat = uv.fs_stat(path)
-  if not stat or stat.size == 0 then
-    -- A new note, or the blank file Obsidian leaves before the first save.
-    fill_buffer(buf, '')
-    notes[buf] = { hint = '', signature = signature(path) }
-  else
-    local file_text, err = read_file(path)
-    if not file_text then
-      return refuse_open(buf, 'cannot read ' .. path .. ': ' .. tostring(err) .. '.')
-    end
-    local name = vim.fs.basename(path)
-    local passphrase = session_passphrase
-    local answer = passphrase and helper.call { op = 'decrypt', password = passphrase, file = file_text }
-    if not answer or answer.error == 'wrong-password' then
-      -- No session passphrase yet, or this note was locked with another one.
-      local prompt = answer and ('Passphrase for ' .. name .. ' (not the session one): ') or ('Passphrase for ' .. name .. ': ')
-      passphrase = config.ask(prompt)
-      if not passphrase or passphrase == '' then
-        return refuse_open(buf, 'no passphrase given.')
-      end
-      answer = helper.call { op = 'decrypt', password = passphrase, file = file_text }
-    end
+-- Which passphrase a note without one of its own (a new note, or the blank file
+-- Obsidian creates) is locked with. One passphrase per folder: it must open a
+-- locked note already there, and the first note in a folder has it typed twice.
+-- The session passphrase is used without asking only when it passes that test.
+local function choose_passphrase(path)
+  local folder, name = vim.fs.dirname(path), vim.fs.basename(path)
+  local function check(passphrase)
+    local answer = helper.call { op = 'check-folder', password = passphrase, folder = folder, exclude = name }
     if not answer.ok then
-      return refuse_open(buf, (answer.message or 'could not open the note') .. '.')
+      return nil, answer.message or 'could not check the folder'
     end
-    session_passphrase = session_passphrase or passphrase
-    fill_buffer(buf, answer.text)
-    notes[buf] = { passphrase = passphrase, hint = answer.hint or '', signature = signature(path) }
+    return answer
   end
 
-  vim.bo[buf].filetype = 'markdown'
-end
-
--- The first locked note in a folder decides its passphrase. A typo here would
--- leave a note that the passphrase for its neighbours cannot open.
-local function opens_a_neighbour(path, passphrase)
-  local dir = vim.fs.dirname(path)
-  local names = {}
-  for name, kind in vim.fs.dir(dir) do
-    if kind == 'file' and name:sub(-6) == '.mdenc' and vim.fs.joinpath(dir, name) ~= path then
-      names[#names + 1] = name
+  if session_passphrase then
+    local found, why = check(session_passphrase)
+    if not found then
+      return nil, why .. '.'
+    end
+    if found.total > 0 and found.opened then
+      return session_passphrase
     end
   end
-  table.sort(names)
-  for _, name in ipairs(names) do
-    local file_text = read_file(vim.fs.joinpath(dir, name))
-    if file_text and file_text ~= '' then
-      local answer = helper.call { op = 'decrypt', password = passphrase, file = file_text }
-      if answer.ok then
-        return true
-      end
-      return false, string.format('this passphrase does not open %s in the same folder. Open that note first if you mean to use its passphrase.', name)
-    end
-  end
-  return true
-end
 
-local function new_passphrase(path)
-  local first = config.ask 'New passphrase: '
-  if not first or first == '' then
+  local typed = config.ask('Passphrase for locked notes in ' .. vim.fs.basename(folder) .. '/: ')
+  if not typed or typed == '' then
     return nil, 'no passphrase given.'
   end
-  if config.ask 'Repeat passphrase: ' ~= first then
+  local found, why = check(typed)
+  if not found then
+    return nil, why .. '.'
+  end
+  if found.total > 0 then
+    if not found.opened then
+      return nil, 'this passphrase does not open the locked notes already in this folder.'
+    end
+  elseif config.ask 'First locked note in this folder. Repeat the passphrase: ' ~= typed then
     return nil, 'the passphrases do not match.'
   end
-  local ok, why = opens_a_neighbour(path, first)
-  if not ok then
-    return nil, why
-  end
-  return first
+  return typed, nil, true
 end
 
-local function write(buf, path, bang)
+local function write(buf)
   local note = notes[buf]
   if not note or note.failed then
     return report 'this note was not opened, so there is nothing to save. :e to retry.'
   end
-  if not bang and signature(path) ~= note.signature then
-    return report(vim.fs.basename(path) .. ' changed on disk since it was opened (a sync?). :e! loads the new version, :w! overwrites it.')
+  local path = note.path
+  local bang = vim.v.cmdbang == 1
+  local function unchanged_on_disk()
+    return bang or disk_hash(path) == note.hash
+  end
+  local stale = vim.fs.basename(path) .. ' changed on disk since it was opened (a sync?). :e! loads the new version, :w! overwrites it.'
+  if not unchanged_on_disk() then
+    return report(stale)
   end
 
-  local passphrase = note.passphrase or session_passphrase
+  local passphrase, just_typed = note.passphrase, false
   if not passphrase then
     local why
-    passphrase, why = new_passphrase(path)
+    passphrase, why, just_typed = choose_passphrase(path)
     if not passphrase then
       return report(why .. ' Nothing was saved.')
     end
   end
 
-  local text = buffer_text(buf)
+  local text = buffer_text(buf, note)
   local locked = helper.call { op = 'encrypt', password = passphrase, hint = note.hint or '', text = text }
   if not locked.ok then
     return report((locked.message or 'could not lock the note') .. ' Nothing was saved.')
@@ -205,16 +180,99 @@ local function write(buf, path, bang)
   if not check.ok or check.text ~= text then
     return report 'the locked copy does not open back to the same text. Nothing was saved.'
   end
+  if not unchanged_on_disk() then -- again: locking took a moment, a prompt longer
+    return report(stale)
+  end
   local ok, err = replace_file(path, locked.file)
   if not ok then
     return report('cannot write ' .. path .. ': ' .. tostring(err) .. '. Nothing was saved.')
   end
 
   note.passphrase = passphrase
-  note.signature = signature(path)
-  session_passphrase = session_passphrase or passphrase
+  note.hash = vim.fn.sha256(locked.file)
+  note.opened_empty = false
+  if just_typed then
+    session_passphrase = session_passphrase or passphrase
+  end
   vim.bo[buf].modified = false
   vim.api.nvim_echo({ { string.format('"%s" locked and written', vim.fn.fnamemodify(path, ':~:.')) } }, false, {})
+end
+
+-- Every way of writing a locked buffer comes through here: :w, :w name,
+-- :saveas, a range (:1,5w), an append (:w >>). Only a whole-note save to the
+-- note's own file is carried out. Anything else would put plain text on disk
+-- or leave a second copy that the buffer no longer matches.
+local function on_write(event, args)
+  local buf = args.buf
+  local note = notes[buf]
+  local target = vim.fn.fnamemodify(args.file, ':p')
+  if note and vim.api.nvim_buf_get_name(buf) ~= note.path then
+    -- :saveas renames the buffer before it writes. Take the name back.
+    vim.api.nvim_buf_set_name(buf, note.path)
+  end
+  if event ~= 'BufWriteCmd' then
+    return report 'a locked note is saved whole. Writing part of it, or appending it to a file, is not supported.'
+  end
+  if note and target ~= note.path then
+    return report 'a locked note is saved in place. To copy it, copy the file; to export it as plain text, run `mdenc unlock` in a terminal.'
+  end
+  write(buf)
+end
+
+local function open(buf, path)
+  -- Before any text is in the buffer: nothing that writes it to disk.
+  vim.bo[buf].swapfile = false
+  vim.bo[buf].undofile = false
+  vim.bo[buf].modeline = false -- a modeline in a note could switch those back on
+  vim.bo[buf].buftype = 'acwrite'
+  notes[buf] = nil
+
+  local group = vim.api.nvim_create_augroup('mdenc_buffer_' .. buf, { clear = true })
+  for _, event in ipairs { 'BufWriteCmd', 'FileWriteCmd', 'FileAppendCmd' } do
+    vim.api.nvim_create_autocmd(event, {
+      group = group,
+      buffer = buf,
+      callback = function(args)
+        on_write(event, args)
+      end,
+    })
+  end
+
+  -- The text and the hash come from one read, taken before any prompt, so a
+  -- note that is replaced while the prompt is up is noticed at the next save.
+  local file_text = read_file(path)
+  if not file_text or file_text == '' then
+    -- A new note, or the blank file Obsidian leaves before the first save.
+    fill_buffer(buf, '')
+    notes[buf] = { path = path, hint = '', hash = file_text and vim.fn.sha256(file_text) or nil, opened_empty = true }
+  else
+    local name = vim.fs.basename(path)
+    local passphrase = session_passphrase
+    local answer = passphrase and helper.call { op = 'decrypt', password = passphrase, file = file_text }
+    if not answer or answer.error == 'wrong-password' then
+      -- No session passphrase yet, or this note was locked with another one.
+      local prompt = answer and ('Passphrase for ' .. name .. ' (not the session one): ') or ('Passphrase for ' .. name .. ': ')
+      passphrase = config.ask(prompt)
+      if not passphrase or passphrase == '' then
+        return refuse_open(buf, path, 'no passphrase given.')
+      end
+      answer = helper.call { op = 'decrypt', password = passphrase, file = file_text }
+    end
+    if not answer.ok then
+      return refuse_open(buf, path, (answer.message or 'could not open the note') .. '.')
+    end
+    session_passphrase = session_passphrase or passphrase
+    fill_buffer(buf, answer.text)
+    notes[buf] = {
+      path = path,
+      passphrase = passphrase,
+      hint = answer.hint or '',
+      hash = vim.fn.sha256(file_text),
+      opened_empty = answer.text == '',
+    }
+  end
+
+  vim.bo[buf].filetype = 'markdown'
 end
 
 local function new_note(title)
@@ -237,7 +295,9 @@ local function new_note(title)
   vim.cmd.edit(vim.fn.fnameescape(path))
 end
 
---- Forget the passphrase and close locked notes that have no unsaved changes.
+--- Forget the session passphrase and close locked notes that have no unsaved
+--- changes. A note with unsaved changes stays open and can still be saved, but
+--- saving it does not bring the session passphrase back.
 function M.forget()
   session_passphrase = nil
   local kept = {}
@@ -272,11 +332,15 @@ function M.setup(opts)
       open(args.buf, vim.fn.fnamemodify(args.match, ':p'))
     end,
   })
-  vim.api.nvim_create_autocmd('BufWriteCmd', {
+  -- A buffer that is not a locked note must not be written to a .mdenc name:
+  -- the file would be plain text wearing the extension of a locked one.
+  vim.api.nvim_create_autocmd({ 'BufWriteCmd', 'FileWriteCmd', 'FileAppendCmd' }, {
     group = group,
     pattern = '*.mdenc',
     callback = function(args)
-      write(args.buf, vim.fn.fnamemodify(args.match, ':p'), vim.v.cmdbang == 1)
+      if not notes[args.buf] then
+        report 'only a locked note can be written to a .mdenc file. Use :MdencNew, or `mdenc lock` in a terminal.'
+      end
     end,
   })
   vim.api.nvim_create_autocmd({ 'BufUnload', 'BufWipeout' }, {

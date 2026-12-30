@@ -99,13 +99,28 @@ end)
 
 test('buffer_options_keep_plaintext_off_disk', function(dir)
   local path = locked(dir, 'note', 'secret\n')
+  -- Globals as a real config may have them: swap, persistent undo, modelines.
+  vim.o.swapfile, vim.o.updatecount, vim.o.undofile, vim.o.modeline = true, 200, true, true
+  vim.o.directory, vim.o.undodir = dir .. '/swap//', dir .. '/undo'
   answers = { PASS }
   edit(path)
   eq(false, vim.bo.swapfile, 'swapfile')
   eq(false, vim.bo.undofile, 'undofile')
+  eq(false, vim.bo.modeline, 'modeline')
   eq('acwrite', vim.bo.buftype, 'buftype')
+  eq('', vim.fn.swapname(vim.api.nvim_get_current_buf()), 'swap file name')
   vim.api.nvim_buf_set_lines(0, 0, -1, false, { 'changed secret' })
-  eq({ 'note.mdenc' }, vim.fn.readdir(dir), 'files beside the note')
+  save()
+  eq({ 'note.mdenc' }, vim.fn.readdir(dir), 'files beside the note (no swap, no undo)')
+  vim.o.swapfile, vim.o.undofile = false, false
+end)
+
+test('modeline_in_a_note_cannot_turn_the_swap_file_on', function(dir)
+  local path = locked(dir, 'note', 'secret\nvim: set swapfile :\n')
+  vim.o.modeline, vim.o.modelines = true, 5
+  answers = { PASS }
+  edit(path)
+  eq(false, vim.bo.swapfile, 'swapfile')
 end)
 
 test('cached_passphrase_is_reused', function(dir)
@@ -360,6 +375,226 @@ test('lock_forgets_the_passphrase_and_closes_notes', function(dir)
   answers = { PASS }
   edit(a)
   eq(2, #asked, 'prompts')
+end)
+
+-- ---- added after review -------------------------------------------------------
+
+test('saving_twice_works', function(dir)
+  local path = locked(dir, 'note', 'v1\n')
+  answers = { PASS }
+  edit(path)
+  vim.api.nvim_buf_set_lines(0, 0, -1, false, { 'v2' })
+  save()
+  vim.api.nvim_buf_set_lines(0, 0, -1, false, { 'v3' })
+  save()
+  eq(0, #errors(), 'errors: ' .. last_error())
+  eq('v3\n', (show(path)), 'file')
+end)
+
+test('touching_the_file_is_not_a_change', function(dir)
+  local path = locked(dir, 'note', 'v1\n')
+  answers = { PASS }
+  edit(path)
+  uv.fs_utime(path, os.time() + 100, os.time() + 100)
+  vim.api.nvim_buf_set_lines(0, 0, -1, false, { 'v2' })
+  save()
+  eq('v2\n', (show(path)), 'file')
+end)
+
+test('file_replaced_during_the_prompt_is_noticed', function(dir)
+  local path = locked(dir, 'note', 'opened version\n')
+  -- The sync lands while the passphrase prompt is on screen.
+  mdenc.setup {
+    helper = HELPER,
+    ask = function()
+      locked(dir, 'note', 'synced while the prompt was up\n')
+      return PASS
+    end,
+  }
+  edit(path)
+  mdenc.setup { ask = ask, helper = HELPER }
+  vim.api.nvim_buf_set_lines(0, 0, -1, false, { 'edit made here' })
+  save()
+  if (show(path)) ~= 'synced while the prompt was up\n' then
+    error 'the version that arrived during the prompt was overwritten'
+  end
+  assert(last_error():find 'changed on disk', last_error())
+end)
+
+test('short_write_does_not_replace_the_note', function(dir)
+  local path = locked(dir, 'note', 'kept\n')
+  local before = read(path)
+  answers = { PASS }
+  edit(path)
+  vim.api.nvim_buf_set_lines(0, 0, -1, false, { 'not saved' })
+  -- The disk takes the first 100 bytes and reports just that.
+  local real_write = uv.fs_write
+  uv.fs_write = function(fd, data, ...)
+    return real_write(fd, data:sub(1, 100), ...)
+  end
+  local ok, err = pcall(save)
+  uv.fs_write = real_write
+  assert(ok, err)
+  eq(before, read(path), 'file')
+  eq(true, vim.bo.modified, 'modified')
+  assert(last_error() ~= '', 'no error reported')
+  eq({ 'note.mdenc' }, vim.fn.readdir(dir), 'no temp files left')
+end)
+
+test('partial_write_is_refused', function(dir)
+  local path = locked(dir, 'note', 'line one\nline two\nline three\n')
+  local before = read(path)
+  answers = { PASS }
+  edit(path)
+  vim.cmd('silent! 1,2write ' .. vim.fn.fnameescape(dir .. '/part.mdenc'))
+  vim.cmd('silent! 1,2write ' .. vim.fn.fnameescape(dir .. '/part.md'))
+  vim.cmd 'silent! 1,2write!'
+  eq({ 'note.mdenc' }, vim.fn.readdir(dir), 'files')
+  eq(before, read(path), 'the note itself')
+  assert(#errors() >= 1, 'no error reported')
+end)
+
+test('append_is_refused', function(dir)
+  local path = locked(dir, 'note', 'secret line\n')
+  local other = locked(dir, 'other', 'other note\n')
+  local before = read(other)
+  answers = { PASS }
+  edit(path)
+  vim.cmd('silent! write >> ' .. vim.fn.fnameescape(other))
+  eq(before, read(other), 'the other note')
+  eq('other note\n', (show(other)), 'the other note still opens')
+end)
+
+test('writing_to_another_name_is_refused', function(dir)
+  local path = locked(dir, 'note', 'secret line\n')
+  answers = { PASS }
+  edit(path)
+  vim.api.nvim_buf_set_lines(0, 0, -1, false, { 'edited secret' })
+  for _, target in ipairs { 'copy.mdenc', 'plain.md', 'plain.txt' } do
+    vim.cmd('silent! write ' .. vim.fn.fnameescape(dir .. '/' .. target))
+    vim.cmd('silent! write! ' .. vim.fn.fnameescape(dir .. '/' .. target))
+  end
+  eq({ 'note.mdenc' }, vim.fn.readdir(dir), 'files')
+  eq(true, vim.bo.modified, 'still modified: the note itself was not saved')
+  eq(path, vim.api.nvim_buf_get_name(0), 'buffer name')
+  assert(last_error():find 'saved in place', last_error())
+  save()
+  eq('edited secret\n', (show(path)), 'a normal save still works afterwards')
+end)
+
+test('saveas_is_refused_and_the_note_keeps_its_name', function(dir)
+  local path = locked(dir, 'note', 'secret line\n')
+  answers = { PASS }
+  edit(path)
+  vim.api.nvim_buf_set_lines(0, 0, -1, false, { 'edited secret' })
+  vim.cmd('silent! saveas ' .. vim.fn.fnameescape(dir .. '/exported.md'))
+  vim.cmd('silent! saveas! ' .. vim.fn.fnameescape(dir .. '/exported.mdenc'))
+  eq({ 'note.mdenc' }, vim.fn.readdir(dir), 'files')
+  eq(path, vim.api.nvim_buf_get_name(0), 'buffer name')
+  save()
+  eq(0, #vim.tbl_filter(function(n) return n.msg:find 'changed on disk' end, errors()), 'false stale alarms')
+  eq('edited secret\n', (show(path)), 'a normal save still works afterwards')
+end)
+
+test('plain_buffer_cannot_be_written_as_mdenc', function(dir)
+  vim.cmd.enew()
+  vim.api.nvim_buf_set_lines(0, 0, -1, false, { 'plain text that is not locked' })
+  vim.cmd('silent! write ' .. vim.fn.fnameescape(dir .. '/fake.mdenc'))
+  eq({}, vim.fn.readdir(dir), 'files')
+  assert(#errors() >= 1, 'no error reported')
+  vim.cmd 'bwipeout!'
+end)
+
+test('new_note_does_not_inherit_a_passphrase_from_another_folder', function(dir)
+  vim.fn.mkdir(dir .. '/test', 'p')
+  vim.fn.mkdir(dir .. '/real', 'p')
+  local dummy = locked(dir .. '/test', 'dummy', 'throwaway\n', 'test-only-123')
+  locked(dir .. '/real', 'bank', 'x\n', 'the-real-passphrase')
+  answers = { 'test-only-123' }
+  edit(dummy)
+  local fresh = dir .. '/real/new.mdenc'
+  edit(fresh)
+  vim.api.nvim_buf_set_lines(0, 0, -1, false, { 'new secret' })
+  answers = { 'the-real-passphrase' }
+  save()
+  eq(0, #errors(), 'errors: ' .. last_error())
+  eq('new secret\n', (show(fresh, 'the-real-passphrase')), 'locked with the folder passphrase')
+  eq(2, #asked, 'prompts')
+end)
+
+test('first_note_in_a_folder_asks_twice_even_with_a_session_passphrase', function(dir)
+  vim.fn.mkdir(dir .. '/test', 'p')
+  vim.fn.mkdir(dir .. '/empty', 'p')
+  local dummy = locked(dir .. '/test', 'dummy', 'throwaway\n', 'test-only-123')
+  answers = { 'test-only-123' }
+  edit(dummy)
+  local fresh = dir .. '/empty/first.mdenc'
+  edit(fresh)
+  vim.api.nvim_buf_set_lines(0, 0, -1, false, { 'first secret' })
+  answers = { 'chosen-on-purpose', 'chosen-on-purpose' }
+  save()
+  eq('first secret\n', (show(fresh, 'chosen-on-purpose')), 'locked with the typed passphrase')
+  eq(3, #asked, 'prompts')
+end)
+
+test('new_file_passphrase_may_open_any_neighbour', function(dir)
+  locked(dir, 'aaa-first', 'x\n', 'an-older-passphrase')
+  locked(dir, 'bbb-second', 'y\n')
+  local fresh = dir .. '/fresh.mdenc'
+  edit(fresh)
+  vim.api.nvim_buf_set_lines(0, 0, -1, false, { 'brand new' })
+  answers = { PASS }
+  save()
+  eq(0, #errors(), 'errors: ' .. last_error())
+  eq('brand new\n', (show(fresh)), 'saved text')
+end)
+
+test('lock_then_save_does_not_bring_the_passphrase_back', function(dir)
+  local a = locked(dir, 'a', 'one\n')
+  local b = locked(dir, 'b', 'two\n')
+  answers = { PASS }
+  edit(a)
+  vim.api.nvim_buf_set_lines(0, 0, -1, false, { 'unsaved edit' })
+  vim.cmd 'MdencLock'
+  save()
+  eq('unsaved edit\n', (show(a)), 'the kept note can still be saved')
+  answers = { PASS }
+  edit(b)
+  eq(2, #asked, 'prompts: opening another note must ask again')
+end)
+
+test('damaged_note_is_not_overwritten_with_a_cached_passphrase', function(dir)
+  local good = locked(dir, 'good', 'one\n')
+  local damaged = dir .. '/damaged.mdenc'
+  local file = vim.json.decode(read(good))
+  file.encodedData = (file.encodedData:sub(1, 1) == 'A' and 'B' or 'A') .. file.encodedData:sub(2)
+  write(damaged, vim.json.encode(file))
+  local before = read(damaged)
+  answers = { PASS, PASS, PASS, PASS }
+  edit(good)
+  edit(damaged)
+  eq(false, vim.bo.modifiable, 'modifiable')
+  vim.cmd 'silent! write'
+  vim.cmd 'silent! write!'
+  eq(before, read(damaged), 'the damaged file is left as it was')
+end)
+
+test('lone_newline_note_stays_a_newline', function(dir)
+  local path = locked(dir, 'note', '\n')
+  answers = { PASS }
+  edit(path)
+  vim.bo.modified = true
+  save()
+  eq('\n', (show(path)), 'saved text')
+end)
+
+test('empty_note_stays_empty', function(dir)
+  local path = locked(dir, 'note', '')
+  answers = { PASS }
+  edit(path)
+  vim.bo.modified = true
+  save()
+  eq('', (show(path)), 'saved text')
 end)
 
 test('checkhealth_reports_ok', function()

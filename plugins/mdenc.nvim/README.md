@@ -17,12 +17,19 @@ read and changed on either side.
 A note that cannot be opened (wrong passphrase, damaged file) stays empty and
 read-only, so nothing can be saved over the real note. `:e` retries.
 
-If the file changed on disk while it was open, for instance after a sync from
-the phone, `:w` refuses. `:e!` loads the new version, `:w!` overwrites it.
+A locked note is saved whole and in place. `:w other-name`, `:saveas`, a range
+such as `:1,5w file` and `:w >> file` are refused, because each would either put
+plain text on disk or leave a copy the buffer no longer matches. To copy a note,
+copy the file; to export one as plain text, use `mdenc unlock`.
 
-The first locked note in a folder decides that folder's passphrase: a new note
-is refused when its passphrase does not open a neighbour. Open the neighbour
-first if you mean to use a second passphrase.
+If the file changed on disk while it was open, for instance after a sync from
+the phone, `:w` refuses. `:e!` loads the new version, `:w!` overwrites it. The
+check compares content, not timestamps.
+
+One passphrase per folder. A new note (or the blank file Obsidian creates) is
+locked with the session passphrase only if that passphrase opens a note already
+in the folder; otherwise it is asked for, and must open one. The first note in a
+folder has its passphrase typed twice.
 
 ## Command line
 
@@ -51,14 +58,17 @@ It needs Node.js 20 or later and nothing else: the helper is committed pre-built
 
 ## What stays off the disk, and what does not
 
-- Locked buffers have no swap file and no undo file, and only encrypted text is
-  written, to a temporary file beside the note that is then renamed over it.
-- Before the file is replaced, the encrypted copy is decrypted again and
-  compared with the buffer.
-- The passphrase is kept in memory until Neovim exits or `:MdencLock`. It is
-  passed to the helper on stdin, never on a command line.
-- **Gap:** text yanked from a locked note goes into registers like any other
-  text, and Neovim saves registers in its ShaDa file.
+- Locked buffers have no swap file and no undo file, and modelines are off for
+  them so a note cannot switch those back on.
+- Only encrypted text is written: to a temporary file beside the note, which is
+  read back, compared, and then renamed over the note.
+- Before that, the encrypted copy is decrypted again and compared with the
+  buffer.
+- The passphrase is kept in memory until Neovim exits or `:MdencLock`. There is
+  no idle timeout. It is passed to the helper on stdin, never on a command line.
+- **Gap:** text yanked or deleted in a locked note goes into registers like any
+  other text. Neovim saves registers and search patterns in its ShaDa file, and
+  with `clipboard=unnamedplus` they also go to the system clipboard.
 - File pickers and previewers show the encrypted file, not the note. The content
   of a locked note is not searchable; its file name is.
 

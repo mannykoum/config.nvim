@@ -1,0 +1,4 @@
+# The Meld Encrypt release the helper is built from. build.sh reads this file.
+tag=3.1.1
+commit=cb17ad921dcf9817b21da887df13e47a86987642
+esbuild=0.28.2

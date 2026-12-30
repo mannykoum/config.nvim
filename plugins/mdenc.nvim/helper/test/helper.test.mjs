@@ -286,6 +286,116 @@ test('empty_passphrase_is_refused', () => {
   assert.equal(fs.existsSync(path.join(dir, 'a.md')), true);
 });
 
+// ---- added after review ------------------------------------------------------
+
+test('check_folder_says_whether_the_passphrase_opens_a_neighbour', () => {
+  const dir = tmpdir();
+  fs.writeFileSync(path.join(dir, 'a.md'), 'one');
+  fs.writeFileSync(path.join(dir, 'b.md'), 'two');
+  cli(['lock', 'a.md'], dir, 'first-passphrase');
+  cli(['lock', '--allow-different', 'b.md'], dir, 'second-passphrase');
+  fs.writeFileSync(path.join(dir, 'blank.mdenc'), '');
+  const ask = (password, exclude) => rpc({ op: 'check-folder', password, folder: dir, exclude });
+  assert.deepEqual(ask('second-passphrase'), { ok: true, total: 2, opened: true });
+  assert.deepEqual(ask('neither'), { ok: true, total: 2, opened: false });
+  assert.deepEqual(ask('second-passphrase', 'b.mdenc'), { ok: true, total: 1, opened: false });
+  assert.deepEqual(rpc({ op: 'check-folder', password: 'x', folder: path.join(dir, 'missing') }), { ok: true, total: 0, opened: false });
+});
+
+test('lock_refuses_a_file_that_is_already_locked', () => {
+  const dir = tmpdir();
+  fs.writeFileSync(path.join(dir, 'a.md'), 'x');
+  cli(['lock', 'a.md'], dir);
+  const before = fs.readFileSync(path.join(dir, 'a.mdenc'));
+  const r = cli(['lock', 'a.mdenc'], dir);
+  assert.equal(r.status, 1);
+  assert.deepEqual(fs.readFileSync(path.join(dir, 'a.mdenc')), before);
+  assert.equal(fs.existsSync(path.join(dir, 'a.mdenc.mdenc')), false);
+});
+
+test('lock_refuses_a_symlink_and_leaves_link_and_target', () => {
+  const dir = tmpdir();
+  fs.writeFileSync(path.join(dir, 'real.md'), 'plain');
+  fs.symlinkSync('real.md', path.join(dir, 'link.md'));
+  const r = cli(['lock', 'link.md'], dir);
+  assert.equal(r.status, 1);
+  assert.equal(fs.lstatSync(path.join(dir, 'link.md')).isSymbolicLink(), true);
+  assert.equal(fs.readFileSync(path.join(dir, 'real.md'), 'utf8'), 'plain');
+  assert.equal(fs.existsSync(path.join(dir, 'link.mdenc')), false);
+});
+
+test('lock_keeps_a_file_that_would_not_come_back_identical', () => {
+  // A byte-order mark is dropped when the note is decrypted, so the locked copy
+  // would not be the same file. The comparison must catch it.
+  const dir = tmpdir();
+  const bytes = Buffer.concat([Buffer.from([0xef, 0xbb, 0xbf]), Buffer.from('with a BOM\n')]);
+  fs.writeFileSync(path.join(dir, 'bom.md'), bytes);
+  const r = cli(['lock', 'bom.md'], dir);
+  assert.equal(r.status, 1);
+  assert.deepEqual(fs.readFileSync(path.join(dir, 'bom.md')), bytes);
+  assert.deepEqual(fs.readdirSync(dir), ['bom.md']);
+});
+
+test('lock_keeps_the_source_when_the_destination_cannot_be_written', () => {
+  const dir = tmpdir();
+  fs.writeFileSync(path.join(dir, 'a.md'), 'keep me');
+  fs.writeFileSync(path.join(dir, 'blocker'), 'a file where a folder is needed');
+  fs.writeFileSync(path.join(dir, 'map.tsv'), 'a.md\tblocker/a.mdenc\n');
+  const r = cli(['lock', '--map', 'map.tsv'], dir);
+  assert.equal(r.status, 1);
+  assert.equal(fs.readFileSync(path.join(dir, 'a.md'), 'utf8'), 'keep me');
+});
+
+test('lock_leaves_nothing_behind_when_the_disk_write_fails', () => {
+  // The shell lets the helper write one kilobyte and then fails, like a full disk.
+  const dir = tmpdir();
+  const text = 'line of a longer note\n'.repeat(400);
+  fs.writeFileSync(path.join(dir, 'big.md'), text);
+  const command = `trap '' XFSZ; ulimit -f 1; '${process.execPath}' '${HELPER}' lock big.md --passphrase-stdin`;
+  const r = spawnSync('bash', ['-c', command], { cwd: dir, input: PASS + '\n', encoding: 'utf8' });
+  assert.equal(r.status, 1, r.stdout + r.stderr);
+  assert.equal(fs.readFileSync(path.join(dir, 'big.md'), 'utf8'), text);
+  assert.deepEqual(fs.readdirSync(dir), ['big.md']);
+});
+
+test('lock_map_rejects_a_destination_listed_twice', () => {
+  const dir = tmpdir();
+  fs.writeFileSync(path.join(dir, 'a.md'), 'a');
+  fs.writeFileSync(path.join(dir, 'b.md'), 'b');
+  fs.writeFileSync(path.join(dir, 'map.tsv'), 'a.md\tlocked/x.mdenc\nb.md\tlocked/x.mdenc\n');
+  const r = cli(['lock', '--map', 'map.tsv'], dir);
+  assert.equal(r.status, 1);
+  assert.match(String(r.stderr), /twice/);
+  assert.equal(fs.existsSync(path.join(dir, 'a.md')), true);
+  assert.equal(fs.existsSync(path.join(dir, 'locked')), false);
+});
+
+test('lock_map_rejects_a_source_listed_twice', () => {
+  const dir = tmpdir();
+  fs.writeFileSync(path.join(dir, 'a.md'), 'a');
+  fs.writeFileSync(path.join(dir, 'map.tsv'), 'a.md\tlocked/x.mdenc\na.md\tlocked/y.mdenc\n');
+  const r = cli(['lock', '--map', 'map.tsv'], dir);
+  assert.equal(r.status, 1);
+  assert.match(String(r.stderr), /twice/);
+  assert.equal(fs.existsSync(path.join(dir, 'a.md')), true);
+});
+
+test('unlock_refuses_to_overwrite_an_existing_note', () => {
+  const dir = tmpdir();
+  fs.writeFileSync(path.join(dir, 'a.md'), 'locked text');
+  cli(['lock', 'a.md'], dir);
+  fs.writeFileSync(path.join(dir, 'a.md'), 'a newer plain note');
+  const r = cli(['unlock', 'a.mdenc'], dir);
+  assert.equal(r.status, 1);
+  assert.equal(fs.readFileSync(path.join(dir, 'a.md'), 'utf8'), 'a newer plain note');
+  assert.equal(fs.existsSync(path.join(dir, 'a.mdenc')), true);
+});
+
+test('wrong_passphrase_message_admits_the_file_may_be_damaged', () => {
+  const enc = rpc({ op: 'encrypt', password: PASS, hint: '', text: 'x' });
+  assert.match(rpc({ op: 'decrypt', password: 'nope', file: enc.file }).message, /Wrong passphrase, or the file is damaged/);
+});
+
 test('unknown_command_exits_2_with_usage', () => {
   const r = spawnSync(process.execPath, [HELPER, 'explode'], { encoding: 'utf8' });
   assert.equal(r.status, 2);
@@ -341,4 +451,32 @@ test('terminal_prompt_show_asks_once', needsScript, async () => {
   assert.equal(r.status, 0, r.output);
   assert.ok(!r.output.includes('Repeat'));
   assert.match(r.output, /shown at a terminal/);
+});
+
+test('terminal_prompt_ctrl_u_starts_the_line_again', needsScript, async () => {
+  const dir = tmpdir();
+  fs.writeFileSync(path.join(dir, 'a.md'), 'retyped');
+  const retyped = `oops\x15${PASS}`;
+  const r = await withTerminal(['lock', 'a.md'], dir, [retyped, retyped]);
+  assert.equal(r.status, 0, r.output);
+  assert.equal(String(cli(['show', 'a.mdenc'], dir).stdout), 'retyped');
+});
+
+test('terminal_prompt_ctrl_w_erases_a_word', needsScript, async () => {
+  const dir = tmpdir();
+  fs.writeFileSync(path.join(dir, 'a.md'), 'word erased');
+  const typed = 'correct horse zebra\x17battery';
+  const r = await withTerminal(['lock', 'a.md'], dir, [typed, typed]);
+  assert.equal(r.status, 0, r.output);
+  assert.equal(String(cli(['show', 'a.mdenc'], dir, 'correct horse battery').stdout), 'word erased');
+});
+
+test('terminal_prompt_stops_at_an_arrow_key', needsScript, async () => {
+  const dir = tmpdir();
+  fs.writeFileSync(path.join(dir, 'a.md'), 'x');
+  const r = await withTerminal(['lock', 'a.md'], dir, ['abc\x1b[Dd', 'abc\x1b[Dd']);
+  assert.notEqual(r.status, 0);
+  assert.match(r.output, /Nothing was changed/);
+  assert.equal(fs.existsSync(path.join(dir, 'a.md')), true);
+  assert.equal(fs.existsSync(path.join(dir, 'a.mdenc')), false);
 });

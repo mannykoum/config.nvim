@@ -13,7 +13,7 @@ import path from 'node:path';
 import tty from 'node:tty';
 
 declare const __UPSTREAM_TAG__: string;
-const HELPER_VERSION = '1.0.0';
+const HELPER_VERSION = '1.1.0';
 
 const USAGE = `Usage: mdenc <command> [options] [FILE...]
 
@@ -51,7 +51,7 @@ async function decryptFile(fileText: string, password: string): Promise<Decrypte
   try {
     const data = JsonFileEncoding.decode(fileText);
     const text = await FileDataHelper.decrypt(data, password);
-    if (text === null) return { ok: false, error: 'wrong-password', message: 'Wrong passphrase' };
+    if (text === null) return { ok: false, error: 'wrong-password', message: 'Wrong passphrase, or the file is damaged' };
     return { ok: true, text, hint: data.hint };
   } catch (error) {
     return { ok: false, error: 'invalid-file', message: `Not a Meld Encrypt note: ${(error as Error).message}` };
@@ -78,6 +78,9 @@ async function handle(request: any): Promise<object> {
   }
   if (request?.op === 'encrypt' && isString(request.password) && isString(request.text)) {
     return { ok: true, file: await encryptFile(request.text, request.password, isString(request.hint) ? request.hint : '') };
+  }
+  if (request?.op === 'check-folder' && isString(request.password) && isString(request.folder)) {
+    return { ok: true, ...(await folderCheck(request.folder, request.password, isString(request.exclude) ? request.exclude : null)) };
   }
   return { ok: false, error: 'bad-request', message: 'Unknown op or missing fields' };
 }
@@ -131,9 +134,18 @@ class Terminal {
           fs.writeSync(this.fd, '\r\n');
           return line;
         }
-        if (char === '\u0003') throw new UserError('Cancelled. Nothing was changed.', 130);
+        if (char === '\u0003' || (char === '\u0004' && line === '')) {
+          throw new UserError('Cancelled. Nothing was changed.', 130);
+        }
         if (char === '\u007f' || char === '\b') line = Array.from(line).slice(0, -1).join('');
+        else if (char === '\u0015') line = '';
+        else if (char === '\u0017') line = line.replace(/\S*\s*$/, '');
         else if (char >= ' ') line += char;
+        else if (char !== '\u0004') {
+          // An arrow key or another shortcut. Guessing what was meant could lock
+          // notes under a passphrase nobody typed on purpose.
+          throw new UserError('That key does not work in the passphrase prompt (only Backspace, Ctrl-U and Ctrl-W do). Nothing was changed.');
+        }
       }
       if (this.ended) return line;
       await new Promise<void>((resolve) => { this.wake = resolve; });
@@ -181,41 +193,81 @@ function readMap(mapFile: string): [string, string][] {
     if (fields.length !== 2 || fields[0] === '' || !fields[1].endsWith('.mdenc')) {
       throw new UserError(`${mapFile} line ${index + 1}: expected "source<TAB>destination.mdenc". Nothing was changed.`);
     }
-    if (seen.has(fields[1])) {
-      throw new UserError(`${mapFile} line ${index + 1}: ${fields[1]} is listed twice. Nothing was changed.`);
+    for (const field of [`from ${fields[0]}`, `to ${fields[1]}`]) {
+      if (seen.has(field)) {
+        throw new UserError(`${mapFile} line ${index + 1}: ${field.replace(/^(from|to) /, '')} is listed twice. Nothing was changed.`);
+      }
+      seen.add(field);
     }
-    seen.add(fields[1]);
     pairs.push([fields[0], fields[1]]);
   });
   return pairs;
 }
 
 // One passphrase per folder: a typo while locking would otherwise leave notes
-// that the passphrase used for their neighbours cannot open.
+// that the passphrase used for their neighbours cannot open. Counts the locked
+// notes in a folder and says whether the passphrase opens at least one.
+async function folderCheck(folder: string, passphrase: string, exclude: string | null): Promise<{ total: number; opened: boolean }> {
+  let total = 0;
+  if (!fs.existsSync(folder)) return { total, opened: false };
+  for (const name of fs.readdirSync(folder).filter((entry) => entry.endsWith('.mdenc') && entry !== exclude).sort()) {
+    const fileText = fs.readFileSync(path.join(folder, name), 'utf8');
+    if (fileText === '') continue;
+    const result = await decryptFile(fileText, passphrase);
+    if (result.ok) return { total: total + 1, opened: true };
+    if (result.error === 'wrong-password') total += 1;
+  }
+  return { total, opened: false };
+}
+
 async function checkFolderPassphrase(folders: string[], passphrase: string): Promise<void> {
   for (const folder of new Set(folders)) {
-    if (!fs.existsSync(folder)) continue;
-    let tried = 0;
-    let opened = false;
-    for (const name of fs.readdirSync(folder).filter((entry) => entry.endsWith('.mdenc')).sort()) {
-      const fileText = fs.readFileSync(path.join(folder, name), 'utf8');
-      if (fileText === '') continue;
-      const result = await decryptFile(fileText, passphrase);
-      if (result.ok) { opened = true; break; }
-      if (result.error === 'wrong-password') tried += 1;
-    }
-    if (!opened && tried > 0) {
+    const { total, opened } = await folderCheck(folder, passphrase, null);
+    if (total > 0 && !opened) {
       throw new UserError(
-        `This passphrase does not open the ${tried} locked note(s) already in ${folder}/. Nothing was changed.\n`
+        `This passphrase does not open the ${total} locked note(s) already in ${folder}/. Nothing was changed.\n`
         + 'Use --allow-different to lock with another passphrase on purpose.');
     }
   }
 }
 
-async function lockOne(source: string, destination: string, passphrase: string): Promise<void> {
-  const stat = fs.statSync(source);
-  if (!stat.isFile()) throw new Error('not a file');
+// Puts `content` at `destination` only if nothing is there, and only after the
+// bytes on disk have been read back and accepted by `verify`. A failure at any
+// point leaves no file behind.
+async function placeFile(destination: string, content: string, mode: number, verify: (onDisk: Buffer) => Promise<boolean>): Promise<void> {
   if (fs.existsSync(destination)) throw new Error(`${destination} already exists`);
+  fs.mkdirSync(path.dirname(destination), { recursive: true });
+  const temp = `${destination}.tmp-${process.pid}`;
+  try {
+    const fd = fs.openSync(temp, 'wx', mode);
+    try {
+      fs.writeFileSync(fd, content);
+      fs.fsyncSync(fd);
+    } finally {
+      fs.closeSync(fd);
+    }
+    if (!(await verify(fs.readFileSync(temp)))) throw new Error('what was written to disk is not what was meant to be written');
+    try {
+      fs.linkSync(temp, destination); // fails if the destination appeared meanwhile
+    } catch (error) {
+      const code = (error as NodeJS.ErrnoException).code;
+      if (code === 'EEXIST') throw new Error(`${destination} already exists`);
+      if (!['EPERM', 'ENOTSUP', 'EOPNOTSUPP', 'ENOSYS'].includes(code ?? '')) throw error;
+      fs.renameSync(temp, destination); // a filesystem without hard links
+      return;
+    }
+  } catch (error) {
+    fs.rmSync(temp, { force: true });
+    throw error;
+  }
+  fs.rmSync(temp, { force: true });
+}
+
+async function lockOne(source: string, destination: string, passphrase: string): Promise<void> {
+  if (source.endsWith('.mdenc')) throw new Error('already a locked note');
+  const stat = fs.lstatSync(source);
+  if (stat.isSymbolicLink()) throw new Error('a symbolic link; lock the file it points to');
+  if (!stat.isFile()) throw new Error('not a file');
   const bytes = fs.readFileSync(source);
   let text: string;
   try {
@@ -224,27 +276,37 @@ async function lockOne(source: string, destination: string, passphrase: string):
     throw new Error('not valid UTF-8 text');
   }
   const fileText = await encryptFile(text, passphrase, '');
-  const check = await decryptFile(fileText, passphrase);
-  if (!check.ok || !Buffer.from(check.text, 'utf8').equals(bytes)) {
-    throw new Error('the encrypted copy does not decrypt back to the same bytes');
+  // The copy that counts is the one on disk: it must open back to the source.
+  await placeFile(destination, fileText, stat.mode & 0o777, async (onDisk) => {
+    const check = await decryptFile(onDisk.toString('utf8'), passphrase);
+    return check.ok && Buffer.from(check.text, 'utf8').equals(bytes);
+  });
+  try {
+    fs.unlinkSync(source);
+  } catch (error) {
+    fs.rmSync(destination, { force: true });
+    throw error;
   }
-  fs.mkdirSync(path.dirname(destination), { recursive: true });
-  fs.writeFileSync(destination, fileText, { flag: 'wx', mode: stat.mode & 0o777 });
-  fs.unlinkSync(source);
 }
 
 async function unlockOne(source: string, passphrase: string): Promise<void> {
   if (!source.endsWith('.mdenc')) throw new Error('not a .mdenc file');
   const destination = `${source.slice(0, -'.mdenc'.length)}.md`;
-  if (fs.existsSync(destination)) throw new Error(`${destination} already exists`);
-  const stat = fs.statSync(source);
+  const stat = fs.lstatSync(source);
+  if (!stat.isFile()) throw new Error('not a regular file');
   const result = await decryptFile(fs.readFileSync(source, 'utf8'), passphrase);
   if (!result.ok) throw new Error(result.message);
-  fs.writeFileSync(destination, result.text, { flag: 'wx', mode: stat.mode & 0o777 });
-  fs.unlinkSync(source);
+  const wanted = Buffer.from(result.text, 'utf8');
+  await placeFile(destination, result.text, stat.mode & 0o777, async (onDisk) => onDisk.equals(wanted));
+  try {
+    fs.unlinkSync(source);
+  } catch (error) {
+    fs.rmSync(destination, { force: true });
+    throw error;
+  }
 }
 
-async function each(verb: string, items: string[], action: (item: string) => Promise<void>): Promise<number> {
+async function each<T>(verb: string, items: T[], label: (item: T) => string, action: (item: T) => Promise<void>): Promise<number> {
   let done = 0;
   let failed = 0;
   for (const item of items) {
@@ -253,7 +315,7 @@ async function each(verb: string, items: string[], action: (item: string) => Pro
       done += 1;
     } catch (error) {
       failed += 1;
-      process.stderr.write(`FAILED ${item}: ${(error as Error).message}\n`);
+      process.stderr.write(`FAILED ${label(item)}: ${(error as Error).message}\n`);
     }
   }
   process.stdout.write(`${verb}: ${done}, failed: ${failed}\n`);
@@ -303,13 +365,12 @@ async function main(argv: string[]): Promise<number> {
     if (pairs.length === 0) throw new UserError(`Nothing to lock.\n\n${USAGE}`, 2);
     const passphrase = await readPassphrase(options.passphraseStdin, true);
     if (!options.allowDifferent) await checkFolderPassphrase(pairs.map(([, destination]) => path.dirname(destination)), passphrase);
-    const destinations = new Map(pairs);
-    return each('locked', pairs.map(([source]) => source), (source) => lockOne(source, destinations.get(source)!, passphrase));
+    return each('locked', pairs, ([source]) => source, ([source, destination]) => lockOne(source, destination, passphrase));
   }
   if (command === 'unlock') {
     if (options.files.length === 0) throw new UserError(`Nothing to unlock.\n\n${USAGE}`, 2);
     const passphrase = await readPassphrase(options.passphraseStdin, false);
-    return each('unlocked', options.files, (file) => unlockOne(file, passphrase));
+    return each('unlocked', options.files, (file) => file, (file) => unlockOne(file, passphrase));
   }
   if (command === 'show') {
     if (options.files.length !== 1) throw new UserError(`show takes one file.\n\n${USAGE}`, 2);

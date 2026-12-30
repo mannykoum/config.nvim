@@ -25,13 +25,19 @@ if [ "$actual" != "$commit" ]; then
     echo "Upstream checkout is at $actual, UPSTREAM pins $commit." >&2
     exit 1
 fi
+if [ -n "$(git -C "$upstream" status --porcelain)" ]; then
+    echo "Upstream checkout $upstream has local changes; delete it and run again." >&2
+    exit 1
+fi
 
-if [ ! -x "$tools/node_modules/.bin/esbuild" ]; then
+if [ "$("$tools/node_modules/.bin/esbuild" --version 2>/dev/null)" != "$esbuild_version" ]; then
     mkdir -p "$tools"
     npm install --prefix "$tools" --ignore-scripts --no-save --no-audit --no-fund \
         "esbuild@$esbuild_version"
 fi
 
+# Run from here so the bundle is the same whatever directory this is called from.
+cd "$here"
 "$tools/node_modules/.bin/esbuild" "$here/src/main.ts" \
     --bundle --platform=node --format=esm --target=node20 \
     --alias:@meld="$upstream/src" \

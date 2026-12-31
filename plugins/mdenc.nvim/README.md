@@ -72,6 +72,49 @@ It needs Node.js 20 or later and nothing else: the helper is committed pre-built
 - File pickers and previewers show the encrypted file, not the note. The content
   of a locked note is not searchable; its file name is.
 
+## Features
+
+- Open, edit and save Meld Encrypt whole-note files in Neovim, in place.
+- The same files open in Obsidian on the phone; older Meld Encrypt formats are
+  read as well.
+- A command for the terminal: `mdenc lock`, `unlock`, `show`, with a map file for
+  locking and renaming many notes in one go.
+- Nothing is replaced or deleted before the encrypted copy on disk has been read
+  back and decrypted to the same bytes.
+- One passphrase per folder, enforced in Neovim and by `mdenc lock`.
+- Refuses what it cannot do safely: files that are already locked, symbolic
+  links, text that is not valid UTF-8, an existing destination.
+- The passphrase prompt in the terminal does not echo, understands Backspace,
+  Ctrl-U and Ctrl-W, and stops at any other control key.
+- Cryptography is the plugin's own code at a pinned release, and the official
+  Meld Encrypt tool is part of the tests.
+
+## To-do
+
+- An idle timeout for the passphrase in Neovim.
+- A picker for locked notes by title.
+- Saving through a symbolic link should write to the file it points to.
+- `mdenc lock` gives one generic message for a file with a byte-order mark or
+  invalid UTF-8; it should say which.
+- A map file may name destinations outside the current directory, and a source
+  whose path starts with `#` is read as a comment.
+- A hang-up or quit signal during the passphrase prompt leaves the terminal in
+  raw mode (`reset` restores it).
+- A crash mid-save can leave a `.tmp-<pid>` file beside a note.
+- Nothing tests the `fsync` calls themselves.
+
+## Not supported, on purpose
+
+- **In-place blocks.** Meld Encrypt can encrypt a selection inside a normal note
+  (the `🔐 … 🔐` markers). Only whole `.mdenc` notes are handled here.
+- **Save as, partial writes, appends** from a locked buffer.
+- **Key files, keychains, biometrics.** A passphrase typed by a person is the
+  only way in.
+- **Changing the passphrase of many notes at once.** `mdenc unlock` then
+  `mdenc lock` does it, with plain text on disk in between.
+- **Keeping yanked text out of registers, ShaDa and the clipboard.**
+- **Windows.** The terminal prompt reads `/dev/tty`.
+
 ## How it works
 
 All cryptography is Meld Encrypt's own code. `helper/src/main.ts` imports the

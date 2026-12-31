@@ -10,6 +10,8 @@
 
 - **Node.js and npm**
   - Required for tools such as `markdownlint-cli2` and other Node-based utilities.
+  - Node.js 20 or later also runs the helper of `plugins/mdenc.nvim` (locked notes, see `NOTES.md`).
+    The dotfiles' `install-notes-tools.sh` checks for it.
   - **macOS:** Install via [Homebrew](https://brew.sh/):
     ```bash
     brew install node
